@@ -517,21 +517,13 @@
   box-shadow: inset 0 0 0 100px var(--stamp);
 }
 
-/* tooltip */
-.redaction::before,
-.redaction::after {
-  position: absolute;
-  left: 50%;
+/* tooltip — rendered as a fixed-position sibling so it escapes any
+   overflow:auto clipping from the scrollable output container */
+.redaction-tooltip {
+  position: fixed;
   pointer-events: none;
-  opacity: 0;
-  transform: translateX(-50%) translateY(4px);
-  transition: opacity 0.14s ease, transform 0.14s ease;
-  z-index: 40;
-}
-
-.redaction::before {
-  content: attr(data-label) '  ·  ' attr(data-score);
-  bottom: calc(100% + 8px);
+  z-index: 1000;
+  transform: translate(-50%, calc(-100% - 8px));
   white-space: nowrap;
   font-family: var(--mono);
   font-size: 10.5px;
@@ -544,27 +536,17 @@
   box-shadow: 2px 2px 0 rgba(20, 17, 10, 0.4);
 }
 
-.redaction::after {
+.redaction-tooltip::after {
   content: '';
-  bottom: calc(100% + 2px);
+  position: absolute;
+  left: 50%;
+  bottom: -4px;
   width: 6px;
   height: 6px;
   background: var(--paper);
   border-right: 1px solid var(--ink);
   border-bottom: 1px solid var(--ink);
-  transform: translateX(-50%) translateY(4px) rotate(45deg);
-}
-
-.redaction:hover::before,
-.redaction:hover::after,
-.redaction:focus-visible::before {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
-}
-.redaction:hover::after,
-.redaction:focus-visible::after {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0) rotate(45deg);
+  transform: translateX(-50%) rotate(45deg);
 }
 
 /* ─── row / actions / buttons ──────────────────────────────────── */

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react'
 import { pipeline } from '@huggingface/transformers'
 import './App.css'
 
@@ -322,6 +322,13 @@ function App() {
   const [variantId, setVariantId] = useState<string>(DEFAULT_WEBGPU_VARIANT)
   const [cacheBuckets, setCacheBuckets] = useState<CacheBucket[]>([])
   const [cacheBusy, setCacheBusy] = useState<string | null>(null)
+  const [tooltip, setTooltip] = useState<{
+    label: string
+    score: string
+    el: HTMLElement
+    x: number
+    y: number
+  } | null>(null)
   const classifierRef = useRef<Classifier | null>(null)
   const loadedVariantRef = useRef<string | null>(null)
   const disposalRef = useRef<Promise<void>>(Promise.resolve())
@@ -375,6 +382,42 @@ function App() {
       void releaseClassifier()
     }
   }, [releaseClassifier])
+
+  const tooltipEl = tooltip?.el ?? null
+  useEffect(() => {
+    if (!tooltipEl) return
+    // Capture so scrolling inside the overflowing output container is caught.
+    const update = (): void => {
+      const r = tooltipEl.getBoundingClientRect()
+      setTooltip((prev) =>
+        prev && prev.el === tooltipEl
+          ? { ...prev, x: r.left + r.width / 2, y: r.top }
+          : prev,
+      )
+    }
+    window.addEventListener('scroll', update, true)
+    window.addEventListener('resize', update)
+    return () => {
+      window.removeEventListener('scroll', update, true)
+      window.removeEventListener('resize', update)
+    }
+  }, [tooltipEl])
+
+  const handleRedactionEnter = useCallback(
+    (e: SyntheticEvent<HTMLSpanElement>): void => {
+      const el = e.currentTarget
+      const r = el.getBoundingClientRect()
+      setTooltip({
+        label: el.dataset.label ?? '',
+        score: el.dataset.score ?? '',
+        el,
+        x: r.left + r.width / 2,
+        y: r.top,
+      })
+    },
+    [],
+  )
+  const handleRedactionLeave = useCallback((): void => setTooltip(null), [])
 
   const segments = useMemo(
     () => buildSegments(processedText, entities),
@@ -732,6 +775,10 @@ function App() {
                         data-score={`${Math.round(s.score * 100)}%`}
                         aria-label={`redacted ${humanLabel(s.label)}`}
                         tabIndex={0}
+                        onMouseEnter={handleRedactionEnter}
+                        onMouseLeave={handleRedactionLeave}
+                        onFocus={handleRedactionEnter}
+                        onBlur={handleRedactionLeave}
                       >
                         {maskText(s.text)}
                       </span>
@@ -816,6 +863,22 @@ function App() {
           <span className="banner-text">S E C R E T</span>
         </div>
       </article>
+
+      {tooltip && (
+        <div
+          className="redaction-tooltip"
+          style={{ left: tooltip.x, top: tooltip.y }}
+          role="tooltip"
+        >
+          {tooltip.label}
+          {tooltip.score && (
+            <>
+              {'  ·  '}
+              {tooltip.score}
+            </>
+          )}
+        </div>
+      )}
     </main>
   )
 }
