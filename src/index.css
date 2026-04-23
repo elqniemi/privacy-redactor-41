@@ -1,0 +1,68 @@
+:root {
+  --paper: #ede4cc;
+  --paper-edge: #ddd0b0;
+  --ink: #14110a;
+  --ink-soft: #463f2f;
+  --ink-faint: rgba(20, 17, 10, 0.58);
+  --ink-hair: rgba(20, 17, 10, 0.28);
+  --rule: rgba(20, 17, 10, 0.68);
+  --redact: #0b0a07;
+  --stamp: #7a1c1a;
+  --surface: #1a1612;
+  --surface-deep: #110e0a;
+
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --type: 'Special Elite', 'Courier New', Courier, monospace;
+
+  font-family: var(--type);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--ink);
+  background: var(--surface);
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100svh;
+  background:
+    radial-gradient(ellipse at 50% -8%, #241e17 0%, transparent 55%),
+    radial-gradient(ellipse at 50% 108%, #1e1812 0%, transparent 55%),
+    var(--surface-deep);
+}
+
+#root {
+  min-height: 100svh;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: var(--ink);
+  color: var(--paper);
+}
