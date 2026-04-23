@@ -1,18 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type SyntheticEvent,
+} from 'react'
 import { pipeline } from '@huggingface/transformers'
 import './App.css'
-
-interface Entity {
-  entity_group: string
-  score: number
-  word: string
-  start?: number
-  end?: number
-}
-
-type Segment =
-  | { type: 'text'; text: string }
-  | { type: 'redacted'; text: string; label: string; score: number }
+import {
+  DEFAULT_ENTITY_LABELS,
+  DEFAULT_REDACTION_POLICY,
+  buildRedactedText,
+  buildRedactionDetails,
+  buildSegments,
+  formatRedactionDetails,
+  humanLabel,
+  maskText,
+  shouldRedactEntity,
+  type CopyMode,
+  type Entity,
+  type RedactionExportFormat,
+  type RedactionPolicy,
+} from './redaction'
 
 type ClassifierFn = (
   text: string,
@@ -87,16 +98,52 @@ const VARIANTS: Variant[] = [
 const DEFAULT_WEBGPU_VARIANT = 'q4-webgpu'
 const DEFAULT_WASM_VARIANT = 'q8-wasm'
 
-const LABEL_NAMES: Record<string, string> = {
-  private_person: 'person',
-  private_email: 'email',
-  private_phone: 'phone',
-  private_address: 'address',
-  private_url: 'url',
-  private_date: 'date',
-  account_number: 'account',
-  secret: 'secret',
+interface PolicyPreset {
+  id: string
+  label: string
+  minScore: number
+  includedLabels: string[]
 }
+
+const POLICY_PRESETS: PolicyPreset[] = [
+  {
+    id: 'balanced',
+    label: 'Balanced review',
+    minScore: 0.5,
+    includedLabels: DEFAULT_ENTITY_LABELS,
+  },
+  {
+    id: 'strict',
+    label: 'Strict full redaction',
+    minScore: 0,
+    includedLabels: DEFAULT_ENTITY_LABELS,
+  },
+  {
+    id: 'contacts',
+    label: 'Contact details only',
+    minScore: 0.45,
+    includedLabels: ['private_email', 'private_phone', 'private_address', 'private_url'],
+  },
+  {
+    id: 'secrets',
+    label: 'Secrets and accounts',
+    minScore: 0.35,
+    includedLabels: ['secret', 'account_number'],
+  },
+  {
+    id: 'people-dates',
+    label: 'People and dates',
+    minScore: 0.65,
+    includedLabels: ['private_person', 'private_date'],
+  },
+]
+
+const IMPORT_EXAMPLE_TEXT = `Name: Jordan Lee
+Job title: VP of Finance
+Email: jordan.lee@example.com
+Phone: +1 (415) 555-0188
+Address: 440 Market Street, San Francisco, CA 94111
+Secret: payroll-import-token-EXAMPLE-01`
 
 const SAMPLE_TEXT = `From: David Chen <david.chen@northwind-capital.com>
 To: Priya Sharma <priya.sharma@northwind-capital.com>
@@ -120,17 +167,6 @@ Regards,
 David Chen
 SVP, Corporate Development`
 
-function humanLabel(raw: string): string {
-  return LABEL_NAMES[raw] ?? raw.replace(/^private_/, '').replace(/_/g, ' ')
-}
-
-// Replace every non-whitespace glyph with a full-block character so the
-// rendered DOM no longer contains the sensitive text. Whitespace is preserved
-// so line breaks inside multi-line entities still wrap correctly.
-function maskText(text: string): string {
-  return text.replace(/\S/g, '█')
-}
-
 async function disposeClassifier(classifier: Classifier | null): Promise<void> {
   try {
     await classifier?.dispose?.()
@@ -138,48 +174,6 @@ async function disposeClassifier(classifier: Classifier | null): Promise<void> {
   } catch {
     /* best-effort cleanup */
   }
-}
-
-function buildSegments(text: string, entities: Entity[]): Segment[] {
-  // Sort by start offset when present; otherwise rely on emission order from
-  // the pipeline (which walks left to right).
-  const ordered = [...entities].sort((a, b) => {
-    if (typeof a.start === 'number' && typeof b.start === 'number') return a.start - b.start
-    return 0
-  })
-
-  const segments: Segment[] = []
-  let cursor = 0
-
-  for (const e of ordered) {
-    let start = typeof e.start === 'number' ? e.start : -1
-    let end = typeof e.end === 'number' ? e.end : -1
-
-    if (start < 0 || end <= start) {
-      // Some tokenizers don't provide offset mapping — locate the word by
-      // scanning forward from the cursor. BPE tokenizers often emit leading
-      // whitespace inside `word`, so we trim before searching.
-      const needle = e.word.trim()
-      if (!needle) continue
-      const idx = text.indexOf(needle, cursor)
-      if (idx < 0) continue
-      start = idx
-      end = idx + needle.length
-    }
-
-    if (start < cursor) continue
-    if (start > cursor) segments.push({ type: 'text', text: text.slice(cursor, start) })
-    segments.push({
-      type: 'redacted',
-      text: text.slice(start, end),
-      label: e.entity_group,
-      score: e.score,
-    })
-    cursor = end
-  }
-
-  if (cursor < text.length) segments.push({ type: 'text', text: text.slice(cursor) })
-  return segments
 }
 
 async function detectWebGPU(): Promise<boolean> {
@@ -317,6 +311,13 @@ function App() {
   const [status, setStatus] = useState<string>('Standby')
   const [showRaw, setShowRaw] = useState<boolean>(false)
   const [copied, setCopied] = useState<boolean>(false)
+  const [copyMode, setCopyMode] = useState<CopyMode>('labels')
+  const [exportFormat, setExportFormat] = useState<RedactionExportFormat>('json')
+  const [minScore, setMinScore] = useState<number>(DEFAULT_REDACTION_POLICY.minScore)
+  const [includedLabels, setIncludedLabels] = useState<string[]>(
+    DEFAULT_REDACTION_POLICY.includedLabels,
+  )
+  const [policyPresetId, setPolicyPresetId] = useState<string>('strict')
   const [webgpu, setWebgpu] = useState<boolean | null>(null)
   const [tab, setTab] = useState<'input' | 'output' | 'storage'>('input')
   const [variantId, setVariantId] = useState<string>(DEFAULT_WEBGPU_VARIANT)
@@ -332,6 +333,7 @@ function App() {
   const classifierRef = useRef<Classifier | null>(null)
   const loadedVariantRef = useRef<string | null>(null)
   const disposalRef = useRef<Promise<void>>(Promise.resolve())
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const selectedVariant = useMemo(
     () => VARIANTS.find((v) => v.id === variantId) ?? VARIANTS[0],
@@ -342,6 +344,10 @@ function App() {
   const currentVariant = useMemo(
     () => VARIANTS.find((v) => v.id === effectiveVariantId) ?? VARIANTS[0],
     [effectiveVariantId],
+  )
+  const redactionPolicy = useMemo<RedactionPolicy>(
+    () => ({ minScore, includedLabels }),
+    [includedLabels, minScore],
   )
 
   useEffect(() => {
@@ -420,23 +426,27 @@ function App() {
   const handleRedactionLeave = useCallback((): void => setTooltip(null), [])
 
   const segments = useMemo(
-    () => buildSegments(processedText, entities),
-    [processedText, entities],
+    () => buildSegments(processedText, entities, redactionPolicy),
+    [processedText, entities, redactionPolicy],
   )
 
   const obfuscatedPlain = useMemo(
-    () =>
-      segments
-        .map((s) => (s.type === 'text' ? s.text : `[${humanLabel(s.label).toUpperCase()}]`))
-        .join(''),
-    [segments],
+    () => buildRedactedText(segments, copyMode),
+    [copyMode, segments],
+  )
+
+  const redactionDetails = useMemo(
+    () => buildRedactionDetails(segments, copyMode),
+    [copyMode, segments],
   )
 
   const legend = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const e of entities) counts.set(e.entity_group, (counts.get(e.entity_group) ?? 0) + 1)
+    for (const s of segments) {
+      if (s.type === 'redacted') counts.set(s.label, (counts.get(s.label) ?? 0) + 1)
+    }
     return [...counts.entries()].sort((a, b) => b[1] - a[1])
-  }, [entities])
+  }, [segments])
 
   const loadModel = useCallback(async (): Promise<ClassifierFn> => {
     if (classifierRef.current && loadedVariantRef.current === currentVariant.id) {
@@ -489,16 +499,65 @@ function App() {
       setStatus('Analyzing document')
       const raw = await classifier(input, { aggregation_strategy: 'simple' })
       const found = raw.filter((e) => e.entity_group && e.entity_group !== 'O')
+      const active = found.filter((e) => shouldRedactEntity(e, redactionPolicy))
       setEntities(found)
       setProcessedText(input)
       setTab('output')
-      setStatus(`Complete · ${found.length} span${found.length === 1 ? '' : 's'} redacted`)
+      setStatus(`Complete · ${active.length} span${active.length === 1 ? '' : 's'} redacted`)
       void refreshCache()
     } catch (err) {
       setStatus(`Error · ${loadErrorMessage(err)}`)
     } finally {
       setLoading(false)
     }
+  }
+
+  const importTextFile = async (file: File | null): Promise<void> => {
+    if (!file || loading) return
+    try {
+      const text = await file.text()
+      setInput(text)
+      setProcessedText('')
+      setEntities([])
+      setTab('input')
+      setStatus(`Imported · ${file.name}`)
+    } catch {
+      setStatus(`Error · Could not read ${file.name}`)
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  const handleDrop = (e: DragEvent<HTMLTextAreaElement>): void => {
+    e.preventDefault()
+    const file = e.dataTransfer.files.item(0)
+    if (file) {
+      void importTextFile(file)
+      return
+    }
+    const text = e.dataTransfer.getData('text/plain')
+    if (text) {
+      setInput(text)
+      setProcessedText('')
+      setEntities([])
+      setTab('input')
+      setStatus('Imported · dropped text')
+    }
+  }
+
+  const handleLabelToggle = (label: string): void => {
+    setPolicyPresetId('custom')
+    setIncludedLabels((prev) =>
+      prev.includes(label) ? prev.filter((x) => x !== label) : [...prev, label],
+    )
+  }
+
+  const applyPolicyPreset = (presetId: string): void => {
+    setPolicyPresetId(presetId)
+    const preset = POLICY_PRESETS.find((p) => p.id === presetId)
+    if (!preset) return
+    setMinScore(preset.minScore)
+    setIncludedLabels(preset.includedLabels)
   }
 
   const handleCopy = async (): Promise<void> => {
@@ -517,6 +576,25 @@ function App() {
     setEntities([])
     setStatus('Standby')
     setTab('input')
+  }
+
+  const handleExportDetails = (): void => {
+    const content = formatRedactionDetails(redactionDetails, exportFormat)
+    const mime =
+      exportFormat === 'json'
+        ? 'application/json'
+        : exportFormat === 'csv'
+          ? 'text/csv'
+          : 'text/plain'
+    const blob = new Blob([content], { type: `${mime};charset=utf-8` })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `privacy-redaction-details.${exportFormat}`
+    document.body.append(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
   }
 
   const handleDeleteBucket = async (bucket: CacheBucket): Promise<void> => {
@@ -656,8 +734,8 @@ function App() {
             disabled={!hasOutput}
           >
             <span className="tab-idx">B.</span>Output
-            {hasOutput && entities.length > 0 && (
-              <span className="tab-badge">{entities.length}</span>
+            {hasOutput && redactionDetails.length > 0 && (
+              <span className="tab-badge">{redactionDetails.length}</span>
             )}
           </button>
           <button
@@ -685,13 +763,130 @@ function App() {
             id="panel-input"
             aria-labelledby="tab-input"
           >
+            <details>
+              <summary>Import and redaction policy</summary>
+              <div className="row">
+                <div className="actions">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".txt,.md,.csv,.json,text/*"
+                    onChange={(e) => void importTextFile(e.target.files?.item(0) ?? null)}
+                    aria-label="Import text file"
+                    hidden
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={loading}
+                  >
+                    Import text file
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setInput(IMPORT_EXAMPLE_TEXT)
+                      setProcessedText('')
+                      setEntities([])
+                      setStatus('Imported · example text')
+                      setTab('input')
+                    }}
+                    disabled={loading}
+                  >
+                    Example import text
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setMinScore(DEFAULT_REDACTION_POLICY.minScore)
+                      setIncludedLabels(DEFAULT_ENTITY_LABELS)
+                      setPolicyPresetId('strict')
+                    }}
+                    disabled={loading}
+                  >
+                    Reset policy
+                  </button>
+                </div>
+              </div>
+              <div className="row">
+                <label>
+                  Example policy{' '}
+                  <select
+                    className="variant-select"
+                    value={policyPresetId}
+                    onChange={(e) => applyPolicyPreset(e.target.value)}
+                    disabled={loading}
+                    aria-label="Example redaction policy"
+                  >
+                    {POLICY_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom</option>
+                  </select>
+                </label>
+                <label>
+                  Threshold{' '}
+                  <input
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={minScore}
+                    onChange={(e) => {
+                      const next = Number(e.target.value)
+                      setPolicyPresetId('custom')
+                      setMinScore(Number.isFinite(next) ? Math.min(1, Math.max(0, next)) : 0)
+                    }}
+                    disabled={loading}
+                    aria-label="Minimum redaction score"
+                  />
+                </label>
+                <div className="actions actions--inline" aria-label="Entity labels to redact">
+                  {DEFAULT_ENTITY_LABELS.map((label) => (
+                    <label key={label}>
+                      <input
+                        type="checkbox"
+                        checked={includedLabels.includes(label)}
+                        onChange={() => handleLabelToggle(label)}
+                        disabled={loading}
+                      />{' '}
+                      {humanLabel(label)}
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <pre className="doc-body raw-body">
+                Visual: ███ ███████ sent ███████████████ about ████████████.
+                {'\n'}
+                Labels: [PERSON] sent [EMAIL] about [SECRET].
+                {'\n\n'}
+                Example text import:
+                {'\n'}
+                {IMPORT_EXAMPLE_TEXT}
+                {'\n\n'}
+                Example policy:
+                {'\n'}
+                labels = person, email, phone, address, url, date, account, secret
+                {'\n'}
+                threshold = 0.50
+                {'\n'}
+                custom label "job title" = not supported by this model
+              </pre>
+            </details>
             <textarea
               className="field"
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={handleDrop}
               spellCheck={false}
               rows={14}
-              placeholder="Paste document text containing sensitive material…"
+              placeholder="Paste or drop document text containing sensitive material…"
             />
             <div className="row">
               <div className="actions">
@@ -758,6 +953,44 @@ function App() {
                 </button>
               </div>
             </div>
+
+            <details>
+              <summary>Copy and export options</summary>
+              <div className="row">
+                <label>
+                  Copy mode{' '}
+                  <select
+                    className="variant-select"
+                    value={copyMode}
+                    onChange={(e) => setCopyMode(e.target.value as CopyMode)}
+                    aria-label="Copy mode"
+                  >
+                    <option value="labels">Entity labels</option>
+                    <option value="masked">Mask glyphs, preserve spacing</option>
+                  </select>
+                </label>
+                <div className="actions actions--inline">
+                  <select
+                    className="variant-select"
+                    value={exportFormat}
+                    onChange={(e) => setExportFormat(e.target.value as RedactionExportFormat)}
+                    aria-label="Redaction details export format"
+                  >
+                    <option value="json">JSON</option>
+                    <option value="csv">CSV</option>
+                    <option value="txt">TXT</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn--small"
+                    onClick={handleExportDetails}
+                    disabled={!hasOutput}
+                  >
+                    Export details
+                  </button>
+                </div>
+              </div>
+            </details>
 
             <div className={`field field--output${showRaw ? ' is-raw' : ''}`}>
               {showRaw ? (
